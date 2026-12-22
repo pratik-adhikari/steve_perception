@@ -18,6 +18,8 @@ from pathlib import Path
 
 import numpy as np
 
+from steve_perception.utils.appearance import similarity
+
 MARGIN = 0.03          # the target must beat every other taught object by this much (cosine similarity)
 THRESH_SLACK = 0.03    # threshold = the views' leave-one-out similarity minimum minus this
 THRESH_RANGE = (0.80, 0.95)  # never below (anything small looks ~0.8 alike) / above (no view would pass)
@@ -41,6 +43,13 @@ def calibrate_threshold(emb):
     np.fill_diagonal(S, -np.inf)
     loo = S.max(axis=1)
     return float(np.clip(loo.min() - THRESH_SLACK, *THRESH_RANGE)), [float(v) for v in loo]
+
+
+# The SAM fingerprint alone hardly separates small objects: a blue pasta box is 0.91 like the red ball, while the box's own
+# untaught sides are only 0.89-0.94 like its taught ones (71 saved robot frames, 2026-12-22). The colours do separate them:
+COLOUR_MIN = 0.5       # colour signature below this (best taught view): not that object
+COLOUR_STRONG = 0.7    # ... at least this alike the target: the fingerprint may be RELAX below the threshold (a side of a
+RELAX = 0.06           #     printed box that was not taught), unless the threshold was set by hand
 
 
 @dataclass
@@ -75,6 +84,7 @@ class ObjectLibrary:
             objects[prof.get("name", y.stem)] = {
                 "emb": emb / np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-9),
                 "sig": np.asarray(d["sig"], float) if "sig" in d else None,
+                "sizes": np.asarray(d["sizes"], float) if "sizes" in d else None,
                 "threshold": float(prof.get("match_threshold") or (prof.get("extra") or {}).get("match_threshold")
                                    or calibrate_threshold(emb)[0]),
                 "profile": prof}
@@ -88,15 +98,29 @@ class ObjectLibrary:
         e = e / max(np.linalg.norm(e), 1e-9)
         return float(np.max(self.objects[name]["emb"] @ e))
 
-    def match(self, emb, target, margin=MARGIN):
+    def colour(self, sig, name):
+        """Best colour similarity of `sig` to one of the object's views (not to their mean: each side of a printed box has
+        its own colours); None without a signature on either side."""
+        S = self.objects[name]["sig"]
+        if sig is None or S is None or not len(S):
+            return None
+        return max(similarity(s, sig) for s in S)
+
+    def match(self, emb, target, margin=MARGIN, sig=None):
+        """sig: the candidate's colour signature — taught objects of clearly other colours are no rivals, and a strong
+        colour match relaxes the fingerprint threshold (COLOUR_STRONG / RELAX)."""
         if target not in self.objects:
             return Match(0.0, "", 0.0, False, f"'{target}' has no taught views")
         if emb is None:
             return Match(0.0, "", 0.0, False, "no fingerprint")
         s = self.score(emb, target)
-        others = [(self.score(emb, n), n) for n in self.objects if n != target]
+        rival = lambda n: (lambda c: c is None or c >= COLOUR_MIN)(self.colour(sig, n))
+        others = [(self.score(emb, n), n) for n in self.objects if n != target and rival(n)]
         so, on = max(others) if others else (0.0, "")
-        thr = self.objects[target]["threshold"]
+        o = self.objects[target]
+        thr, c = o["threshold"], self.colour(sig, target)
+        if c is not None and c >= COLOUR_STRONG and not (o["profile"].get("extra") or {}).get("threshold_manual"):
+            thr = min(thr, max(THRESH_RANGE[0], thr - RELAX))
         if s < thr:
             return Match(s, on, so, False, f"not {target} ({s:.2f} < {thr:.2f})")
         if others and s - so < margin:

@@ -51,7 +51,7 @@ from message_filters import ApproximateTimeSynchronizer, Subscriber
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.time import Time
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, Image, PointCloud2
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -59,7 +59,7 @@ from steve_perception.model_server import GSAM_ENDPOINT, ModelClient, ModelServe
 from steve_perception.utils.appearance import appearance_signature, similarity
 from steve_perception.utils.object_library import MARGIN, ObjectLibrary
 from steve_perception.utils.object_geometry import (R_OPT_TO_XFWD, image_to_array, mask_points,
-                                                    quat_to_mat, sphere_center)
+                                                    quat_to_mat, resting_centre, sphere_center, touches_border)
 from steve_perception.utils.run_record import ImageRecorder, save_folder
 
 # topic names under a camera namespace: (colour, aligned depth, camera_info)
@@ -104,12 +104,21 @@ class GsamTargetDetector(Node):
         self.debug = p("debug_image", True)
         cameras = p("cameras", ["gripper_camera"])
         style = p("topic_style", "realsense")
+        # the table top's height in target_frame (nan: unknown): a non-sphere's centre from its top face (resting_centre)
+        self.table_z = float(p("table_z", float("nan")))
+        self.hold_whole = p("hold_whole", 20.0)      # s  object cut off by the image border: its last whole position kept
+        self.whole = None                            # (position, monotonic time) of the last frame that saw it whole
         server = p("server", GSAM_ENDPOINT)
 
         self.client = ModelClient(server, timeout_s=p("server_timeout", 5.0))
         self.tf = Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = TransformListener(self.tf, self)
         self.pub = self.create_publisher(PointStamped, p("target_topic", "/steve_perception/target_point"), 10)
+        # the object's points for the grasp (narrow side for the jaw, height, footprint), as red_ball_detector sends them.
+        # Without them every taught box counted as its largest extent: "wider than the open gripper" (robot 2026-12-02)
+        cloud_topic = p("target_cloud_topic", "/steve_perception/target_cloud")
+        self.cloud_pub = self.create_publisher(PointCloud2, cloud_topic, 10) if cloud_topic else None
+        self.cloud_max = p("target_cloud_max_points", 600)
         self.dbg_pub = self.create_publisher(Image, "~/debug_image", 1) if self.debug else None
         folder = save_folder(p("save_dir", "auto"), "detector")
         self.rec = None
@@ -206,17 +215,20 @@ class GsamTargetDetector(Node):
         for d in dets:
             d["sim"] = None
             if self.appearance is not None:  # cheap colour check first: a different-looking object is not it
-                d["sim"] = similarity(self.appearance, appearance_signature(rgb, d["mask"]))
+                d["sig"] = appearance_signature(rgb, d["mask"])
+                d["sim"] = similarity(self.appearance, d["sig"])
+                if self.lib is not None:  # the most alike taught side, not only the mean of all sides
+                    d["sim"] = max(d["sim"], self.lib.colour(d["sig"], self.target) or 0.0)
                 if d["sim"] < self.min_sim:
                     d["why"] = f"look {d['sim']:.2f}"
                     continue
             if self.lib is not None:  # is it THIS taught object, and not another taught one?
-                m = self.lib.match(d.get("embedding"), self.target, self.margin)
+                m = self.lib.match(d.get("embedding"), self.target, self.margin, d.get("sig"))
                 d["match"] = m.score
                 if not m.ok:
                     d["why"] = m.why
                     continue
-            p_opt, why = self._locate(d["mask"], depth, K)
+            p_opt, why = self._locate(d["mask"], depth, K, d)
             d["why"] = why
             if p_opt is not None:
                 cands.append((d, p_opt))
@@ -232,7 +244,8 @@ class GsamTargetDetector(Node):
             if tf is None:
                 return
             R, tr = tf
-            world = [(d, R @ (R_OPT_TO_XFWD @ p if c["conv"] == "x_forward" else p) + tr) for d, p in cands]
+            world = [(d, self._world_centre(d, R @ (R_OPT_TO_XFWD @ p if c["conv"] == "x_forward" else p) + tr,
+                                            c, R, tr)) for d, p in cands]
             best = max(world, key=lambda dw: (dw[0].get("match") or 0.0, dw[0]["sim"] or 0.0, dw[0]["score"]))
             tracking = self.last is not None and time.monotonic() - self.last[1] < self.gate_hold
             if tracking:
@@ -263,6 +276,7 @@ class GsamTargetDetector(Node):
             out.header.stamp, out.header.frame_id = rgb_msg.header.stamp, self.target_frame
             out.point.x, out.point.y, out.point.z = (float(v) for v in best[1])
             self.pub.publish(out)
+            self._publish_cloud(out.header, best[0])
             self.last = (best[1], time.monotonic())
             c["n"] += 1
         chosen = best[0] if best else None
@@ -282,6 +296,40 @@ class GsamTargetDetector(Node):
             if save:
                 self.rec.save(vis, c["name"] if chosen else f"{c['name']}_none")
 
+    def _world_centre(self, d, c_ray, c, R, tr):
+        """A non-sphere's centre (target_frame) from its top face and the table; c_ray: the old estimate (surface + half
+        the size along the ray), kept without a table height. Cut off by the image border: the last position seen whole,
+        if what is visible is still there."""
+        if self.shape == "sphere":
+            return c_ray
+        P = d["P"] @ R_OPT_TO_XFWD.T if c["conv"] == "x_forward" else d["P"]
+        d["Pw"], d["cut"] = P @ R.T + tr, touches_border(d["mask"])
+        if not np.isfinite(self.table_z):
+            return c_ray
+        p = resting_centre(d["Pw"], self.table_z)
+        now = time.monotonic()
+        if d["cut"]:
+            if self.whole is not None and now - self.whole[1] < self.hold_whole and np.min(np.linalg.norm(
+                    d["Pw"][:, :2] - self.whole[0][:2], axis=1)) < 0.04:
+                return self.whole[0]
+        elif p is not None:
+            d["whole"] = p
+        return c_ray if p is None else p
+
+    def _publish_cloud(self, header, d):
+        """The chosen object's points, only when seen whole (a cut-off box would read narrower than it is)."""
+        if d.get("whole") is not None:
+            self.whole = (d["whole"], time.monotonic())
+        if self.cloud_pub is None or d.get("Pw") is None or d.get("cut"):
+            return
+        from sensor_msgs_py import point_cloud2
+        P = d["Pw"]
+        if np.isfinite(self.table_z):
+            P = P[P[:, 2] > self.table_z + 0.005]
+        if len(P) >= 30:
+            step = max(1, len(P) // self.cloud_max)
+            self.cloud_pub.publish(point_cloud2.create_cloud_xyz32(header, P[::step].astype(np.float32)))
+
     def _set_state(self, state, why="", score=None):
         """The taught object's detection status for the web GUI / the operator (status_topic, JSON)."""
         self.state, self.state_why, self.state_score = state, why, score
@@ -290,7 +338,7 @@ class GsamTargetDetector(Node):
                                "score": None if score is None else round(float(score), 3)})
         self.status_pub.publish(msg)
 
-    def _locate(self, mask, depth, K):
+    def _locate(self, mask, depth, K, d=None):
         """(centre in the camera optical frame, None) or (None, reason)."""
         P = mask_points(depth, mask, K, self.min_range, self.max_range)
         if len(P) < 30:
@@ -299,11 +347,17 @@ class GsamTargetDetector(Node):
         # apparent size: diameter of a disc of the mask's area vs. the object's at this depth
         d_px = 2.0 * np.sqrt(mask.sum() / np.pi)
         ratio = d_px / (K[0, 0] * self.size / z)
-        if abs(ratio - 1.0) > self.size_tol:
+        lo = hi = 1.0  # a box's sides differ: the range of the taught views' sizes
+        sizes = self.lib.objects[self.target].get("sizes") if self.lib is not None and self.shape != "sphere" else None
+        if sizes is not None and len(sizes):
+            lo, hi = min(1.0, float(sizes.min()) / self.size), max(1.0, float(sizes.max()) / self.size)
+        if not lo * (1.0 - self.size_tol) <= ratio <= hi * (1.0 + self.size_tol):
             return None, f"size x{ratio:.2f}"
         if self.shape == "sphere":
             c = sphere_center(depth, mask, K, self.size / 2, self.min_range, self.max_range)
             return (c, "") if c is not None else (None, "not a sphere")
+        if d is not None:
+            d["P"] = mask_points(depth, mask, K, self.min_range, self.max_range, erode_px=2)  # without the rim
         s = np.median(P, axis=0)
         return s + 0.5 * self.size * s / np.linalg.norm(s), ""
 

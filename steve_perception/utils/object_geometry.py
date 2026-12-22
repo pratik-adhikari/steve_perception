@@ -54,3 +54,30 @@ def sphere_center(depth, mask, K, r, zmin, zmax, erode_px=3, max_sd=0.006):
     res = least_squares(lambda c: np.linalg.norm(P - c, axis=1) - r, m + r * m / np.linalg.norm(m),
                         loss="soft_l1", f_scale=0.003)
     return res.x if np.std(res.fun) < max_sd else None
+
+
+def touches_border(mask, px=2):
+    """The mask reaches the image border: the object is cut off, its extent is not the real one."""
+    m = np.asarray(mask, bool)
+    return bool(m[:px].any() or m[-px:].any() or m[:, :px].any() or m[:, -px:].any())
+
+
+def resting_centre(P, table_z, band=0.02, min_h=0.01, max_h=0.40):
+    """Centre of an object standing or lying on a table (top at z = table_z) from its seen points (N x 3, z up): xy = the
+    middle of its top face (seen whole from above, whatever side faces the camera), z = half its height. The visible
+    surface pushed half the taught size along the ray put a pasta box's centre 1-8 cm too high and off to the camera's
+    far side. None: too few points or not a plausible height."""
+    P = np.asarray(P, float).reshape(-1, 3)
+    P = P[P[:, 2] > table_z + 0.005]
+    if len(P) < 30:
+        return None
+    top = float(np.percentile(P[:, 2], 97))
+    if not min_h <= top - table_z <= max_h:
+        return None
+    xy = P[(P[:, 2] >= top - band) & (P[:, 2] <= top + band)][:, :2]
+    if len(xy) < 10:
+        return None
+    m = xy.mean(0)
+    _, V = np.linalg.eigh(np.cov((xy - m).T))
+    lo, hi = np.percentile((xy - m) @ V, [2, 98], axis=0)
+    return np.array([*(m + V @ (0.5 * (lo + hi))), 0.5 * (top + table_z)])
