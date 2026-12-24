@@ -234,6 +234,8 @@ class GsamTargetDetector(Node):
         if self.t_done is not None:
             step = min(now - self.t_done, 10.0)
             self.dt = step if self.dt == 0.0 else 0.6 * self.dt + 0.4 * step
+        else:
+            self.dt = min(now - t0, 10.0)  # the first picture: its own time (dt 0 looked like a fast detector)
         self.t_done = now
         confirm_t, gate_hold = frame_windows(self.dt, self.confirm_n, self.confirm_t, self.gate_hold)
 
