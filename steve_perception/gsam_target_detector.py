@@ -24,7 +24,8 @@ scores highest.
 Object taught with views (steve_wbc object_teacher: <profile>_views.npz): every mask's SAM fingerprint must match
 the taught views (score >= the profile's match_threshold) AND beat every OTHER taught object in the same folder by
 `margin` (steve_perception.utils.object_library) — a look-alike that was taught too is refused. Before the first
-position is published, `confirm_n` accepted frames within `confirm_t` s must agree (within `gate`); two accepted
+position is published, `confirm_n` accepted frames within `confirm_t` s (longer when the GPU is
+slow: frame_windows) must agree (within `gate`); two accepted
 objects apart with nothing tracked yet is AMBIGUOUS: nothing is published (the robot does not pick either).
 Status (std_msgs/String, JSON) on `status_topic`: {target, state: searching|confirming|confirmed|ambiguous, score,
 why} — what the web GUI shows.
@@ -71,6 +72,16 @@ TOPIC_STYLES = {
 DEFAULT_CAMERAS = {"pan_tilt_camera": ("/pan_tilt_camera/pan_tilt_camera", "x_forward")}
 
 
+SLOW_FRAME = 1.0             # s  model server slower than this per frame: warned (a laptop GPU on battery: ~3 s)
+
+
+def frame_windows(dt, confirm_n, confirm_t, gate_hold):
+    """(confirm window, hold time) [s] for a frame every dt s. The set times fit a GPU at full power (~0.25 s per
+    frame); on battery (20 W limit, 3 s per frame) `confirm_n` frames never fell within confirm_t = 1.5 s: the red ball
+    was found in every frame and never published (robot 2026-12-23). Longer for slow frames, one of them may miss."""
+    return (max(confirm_t, min(1.1 * confirm_n * dt, 12.0)), max(gate_hold, min(2.2 * dt, 8.0)))
+
+
 class GsamTargetDetector(Node):
     def __init__(self):
         super().__init__("gsam_target_detector")
@@ -93,6 +104,7 @@ class GsamTargetDetector(Node):
         self.confirm_n, self.confirm_t = p("confirm_n", 3), p("confirm_t", 1.5)
         self.accepted = []                           # (monotonic time, world position) of accepted frames
         self.confirmed = False
+        self.dt, self.t_done = 0.0, None             # s  time between processed frames (smoothed)
         self.status_pub = self.create_publisher(String, p("status_topic", "/steve_perception/target_status"), 10)
         self.state, self.state_why, self.state_score = "searching", "", None
         self.box_threshold = p("box_threshold", 0.35)
@@ -168,6 +180,12 @@ class GsamTargetDetector(Node):
         msg = "detections: " + ", ".join(f"{k}={c['n']}" for k, c in self.cams.items())
         if n:
             msg += f"  ({n} frames, {self.t_sum / n * 1000:.0f} ms each)"
+        if self.lib is not None:
+            msg += f"  {self.state}" + (f": {self.state_why}" if self.state_why else "")
+        if n and self.t_sum / n > SLOW_FRAME:
+            self.get_logger().warn(f"Grounded SAM needs {self.t_sum / n:.1f} s per frame (GPU power-limited, laptop on "
+                                   "battery?): too slow for a moving object and for a grasp; plug the charger in, or "
+                                   "use a target with the colour detector (hsv)", throttle_duration_sec=30.0)
         if self.err:
             self.get_logger().warn(f"{msg}  model server: {self.err}")
         else:
@@ -206,10 +224,18 @@ class GsamTargetDetector(Node):
             self.get_logger().warn(f"colour {rgb.shape[:2]} and depth {depth.shape} differ: depth must be "
                                    "aligned to colour", throttle_duration_sec=5.0)
             return
+        st = rgb_msg.header.stamp
+        self.img_stamp = st.sec + st.nanosec * 1e-9  # the picture the next status is about
         t0 = time.monotonic()
         dets = self.client.segment(rgb, self.prompt, self.box_threshold, self.text_threshold, embed=self.lib is not None)
         self.t_sum += time.monotonic() - t0
         c["n_req"] += 1
+        now = time.monotonic()
+        if self.t_done is not None:
+            step = min(now - self.t_done, 10.0)
+            self.dt = step if self.dt == 0.0 else 0.6 * self.dt + 0.4 * step
+        self.t_done = now
+        confirm_t, gate_hold = frame_windows(self.dt, self.confirm_n, self.confirm_t, self.gate_hold)
 
         K, cands = c["K"], []
         for d in dets:
@@ -234,7 +260,7 @@ class GsamTargetDetector(Node):
                 cands.append((d, p_opt))
         best = None
         if self.lib is not None and self.confirmed and (self.last is None
-                                                       or time.monotonic() - self.last[1] > self.gate_hold):
+                                                       or time.monotonic() - self.last[1] > gate_hold):
             self.confirmed, self.accepted = False, []  # lost: confirm it again before publishing
         if not cands and self.lib is not None:
             why = next((d["why"] for d in dets if d.get("why")), "" if dets else f"no '{self.prompt}' in view")
@@ -247,7 +273,7 @@ class GsamTargetDetector(Node):
             world = [(d, self._world_centre(d, R @ (R_OPT_TO_XFWD @ p if c["conv"] == "x_forward" else p) + tr,
                                             c, R, tr)) for d, p in cands]
             best = max(world, key=lambda dw: (dw[0].get("match") or 0.0, dw[0]["sim"] or 0.0, dw[0]["score"]))
-            tracking = self.last is not None and time.monotonic() - self.last[1] < self.gate_hold
+            tracking = self.last is not None and time.monotonic() - self.last[1] < gate_hold
             if tracking:
                 near = min(world, key=lambda dw: np.linalg.norm(dw[1] - self.last[0]))
                 if np.linalg.norm(near[1] - self.last[0]) < self.gate:
@@ -262,10 +288,11 @@ class GsamTargetDetector(Node):
         if best is not None and self.lib is not None and not self.confirmed:
             # taught object: publish only once confirm_n frames within confirm_t s agree on where it is
             now = time.monotonic()
-            self.accepted = [a for a in self.accepted if now - a[0] <= self.confirm_t
+            self.accepted = [a for a in self.accepted if now - a[0] <= confirm_t
                              and np.linalg.norm(a[1] - best[1]) < self.gate] + [(now, best[1])]
             if len(self.accepted) < self.confirm_n:
                 self._set_state("confirming", f"{len(self.accepted)}/{self.confirm_n} frames", best[0].get("match"))
+                best[0]["why"] = f"confirming {len(self.accepted)}/{self.confirm_n}"  # (records: not "none" without a reason)
                 best = None
             else:
                 self.confirmed = True
@@ -331,11 +358,13 @@ class GsamTargetDetector(Node):
             self.cloud_pub.publish(point_cloud2.create_cloud_xyz32(header, P[::step].astype(np.float32)))
 
     def _set_state(self, state, why="", score=None):
-        """The taught object's detection status for the web GUI / the operator (status_topic, JSON)."""
+        """The taught object's detection status for the web GUI / the operator (status_topic, JSON). stamp: when the
+        judged picture was taken, dt: seconds per picture — the WBC waits for a slow detector with these."""
         self.state, self.state_why, self.state_score = state, why, score
         msg = String()
         msg.data = json.dumps({"target": self.target, "state": state, "why": why,
-                               "score": None if score is None else round(float(score), 3)})
+                               "score": None if score is None else round(float(score), 3),
+                               "stamp": getattr(self, "img_stamp", 0.0), "dt": round(float(self.dt), 3)})
         self.status_pub.publish(msg)
 
     def _locate(self, mask, depth, K, d=None):
