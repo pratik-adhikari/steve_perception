@@ -13,6 +13,7 @@ REQ socket unusable, so the socket is recreated after every failure.
 """
 
 import pickle
+import time
 
 import numpy as np
 
@@ -50,6 +51,8 @@ class ModelClient:
     def call(self, req, timeout_s=None):
         s = self._socket()
         ms = int(1000 * (self.timeout_s if timeout_s is None else timeout_s))
+        if "127.0.0.1" in self.endpoint or "localhost" in self.endpoint:  # (one clock) nobody waits for it after this
+            req = {**req, "expires": time.monotonic() + ms / 1000.0}
         try:
             s.send(pickle.dumps(req, protocol=pickle.HIGHEST_PROTOCOL))
             if not s.poll(ms):

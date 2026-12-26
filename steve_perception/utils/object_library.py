@@ -50,6 +50,20 @@ def calibrate_threshold(emb):
 COLOUR_MIN = 0.5       # colour signature below this (best taught view): not that object
 COLOUR_STRONG = 0.7    # ... at least this alike the target: the fingerprint may be RELAX below the threshold (a side of a
 RELAX = 0.06           #     printed box that was not taught), unless the threshold was set by hand
+COLOUR_SLACK = 0.12    # an object's own colour minimum: how alike its views' colours are (leave-one-out), minus this, within
+COLOUR_RANGE = (COLOUR_MIN, 0.75)  # these. A yellow box is 0.52-0.66 like the beige milk box, the box itself 0.84-0.99: with
+#                        0.5 for every object the yellow one was taken for it (robot 2026-12-25 13:51)
+COLOUR_LEAD = 0.15     # with such a colour match another taught object is a rival only if its colours fit nearly as well (within this): a
+#                        beige milk carton, 0.99 alike in colour and 0.96 by fingerprint, was refused for a silver-red can at
+#                        0.74 and 0.95 (robot 2026-12-25)
+
+
+def calibrate_colour(sig):
+    """Colour signature minimum of an object from its own views (COLOUR_SLACK, COLOUR_RANGE)."""
+    if sig is None or len(sig) < 3:
+        return COLOUR_MIN
+    loo = [max(similarity(a, b) for j, b in enumerate(sig) if j != i) for i, a in enumerate(sig)]
+    return float(np.clip(min(loo) - COLOUR_SLACK, *COLOUR_RANGE))
 
 
 @dataclass
@@ -59,6 +73,7 @@ class Match:
     other_score: float    # ... its best similarity
     ok: bool
     why: str              # reason when not ok
+    like: bool = False    # like the target itself (threshold, colours), whether or not another taught object is as well
 
 
 class ObjectLibrary:
@@ -82,6 +97,7 @@ class ObjectLibrary:
             if emb.ndim != 2 or not len(emb):
                 continue
             objects[prof.get("name", y.stem)] = {
+                "colour_min": calibrate_colour(d["sig"] if "sig" in d else None),
                 "emb": emb / np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-9),
                 "sig": np.asarray(d["sig"], float) if "sig" in d else None,
                 "sizes": np.asarray(d["sizes"], float) if "sizes" in d else None,
@@ -114,15 +130,23 @@ class ObjectLibrary:
         if emb is None:
             return Match(0.0, "", 0.0, False, "no fingerprint")
         s = self.score(emb, target)
-        rival = lambda n: (lambda c: c is None or c >= COLOUR_MIN)(self.colour(sig, n))
+        c = self.colour(sig, target)
+        least = max(COLOUR_MIN, c - COLOUR_LEAD) if c is not None and c >= COLOUR_STRONG else COLOUR_MIN
+        rival = lambda n: (lambda r: r is None or r >= least)(self.colour(sig, n))
         others = [(self.score(emb, n), n) for n in self.objects if n != target and rival(n)]
         so, on = max(others) if others else (0.0, "")
         o = self.objects[target]
-        thr, c = o["threshold"], self.colour(sig, target)
+        thr = o["threshold"]
         if c is not None and c >= COLOUR_STRONG and not (o["profile"].get("extra") or {}).get("threshold_manual"):
             thr = min(thr, max(THRESH_RANGE[0], thr - RELAX))
         if s < thr:
             return Match(s, on, so, False, f"not {target} ({s:.2f} < {thr:.2f})")
+        for n in self.objects:  # clearly the colours of another taught object that it is like as well
+            r = self.colour(sig, n) if n != target and c is not None else None
+            if r is not None and r >= max(COLOUR_STRONG, c + COLOUR_LEAD) and self.score(emb, n) >= self.objects[n]["threshold"]:
+                return Match(s, n, self.score(emb, n), False, f"the colours of {n} ({c:.2f} vs {r:.2f})")
+        if c is not None and c < o.get("colour_min", COLOUR_MIN):
+            return Match(s, on, so, False, f"other colours than {target} ({c:.2f} < {o['colour_min']:.2f})")
         if others and s - so < margin:
-            return Match(s, on, so, False, f"as much like {on} ({s:.2f} vs {so:.2f})")
-        return Match(s, on, so, True, "")
+            return Match(s, on, so, False, f"as much like {on} ({s:.2f} vs {so:.2f})", like=True)
+        return Match(s, on, so, True, "", like=True)

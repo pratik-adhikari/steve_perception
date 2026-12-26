@@ -38,6 +38,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 DEFAULT_BIND = {"gsam": "tcp://127.0.0.1:5556", "cgn": "tcp://127.0.0.1:5555", "dgn2": "tcp://127.0.0.1:5557"}
 
 
+def expired(req, now=None):
+    """The client no longer waits for this request (ModelClient: `expires`, time.monotonic() of this PC)."""
+    e = req.get("expires") if isinstance(req, dict) else None
+    return e is not None and (time.monotonic() if now is None else now) > e
+
+
 def main():
     p = argparse.ArgumentParser(description="steve_perception model server (one model per process)")
     p.add_argument("model", choices=sorted(DEFAULT_BIND))
@@ -67,14 +73,29 @@ def main():
 
     import zmq
 
-    # bind first: a second server for the same port (one already running) stops before loading
+    # bind first: a second server for the same port (one already running) waits without loading anything and takes over when
+    # that one ends. It stopped at once before: the run had no detector any more when the other program (a teaching launch, a
+    # terminal) ended its server in the middle of it, "object gone" (robot 2026-12-25 14:30)
     ctx = zmq.Context()
     sock = ctx.socket(zmq.REP)
+    waiting = False
     try:
-        sock.bind(bind)
-    except zmq.ZMQError as e:
-        print(f"[model_server] {a.model}: cannot bind {bind} ({e}) — a server is probably running already "
-              "(launch with model_servers:=false to use it)", flush=True)
+        while True:
+            try:
+                sock.bind(bind)
+                break
+            except zmq.ZMQError as e:
+                if e.errno != zmq.EADDRINUSE:
+                    print(f"[model_server] {a.model}: cannot bind {bind} ({e})", flush=True)
+                    return
+                if not waiting:
+                    waiting = True
+                    print(f"[model_server] {a.model}: a server is already running on {bind}: using that one, this one "
+                          "takes over if it ends", flush=True)
+                time.sleep(0.3)
+        if waiting:
+            print(f"[model_server] {a.model}: the other server ended -> taking over", flush=True)
+    except KeyboardInterrupt:
         sock.close(0)
         ctx.term()
         return
@@ -135,6 +156,9 @@ def main():
             t0, req = time.monotonic(), {}
             try:
                 req = pickle.loads(raw)
+                if expired(req):  # its client has given up: computing it only made the next one late too (robot 2026-12-24,
+                    sock.send(pickle.dumps({"error": "expired", "t": 0.0}))  # on battery: not one picture in 60 s)
+                    continue
                 rep = handle(req)
                 rep["error"] = None
             except Exception as e:  # report to the client, keep serving

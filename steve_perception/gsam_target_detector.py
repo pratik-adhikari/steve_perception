@@ -25,8 +25,8 @@ Object taught with views (steve_wbc object_teacher: <profile>_views.npz): every 
 the taught views (score >= the profile's match_threshold) AND beat every OTHER taught object in the same folder by
 `margin` (steve_perception.utils.object_library) — a look-alike that was taught too is refused. Before the first
 position is published, `confirm_n` accepted frames within `confirm_t` s (longer when the GPU is
-slow: frame_windows) must agree (within `gate`); two accepted
-objects apart with nothing tracked yet is AMBIGUOUS: nothing is published (the robot does not pick either).
+slow: frame_windows) must agree (within `gate`); of two accepted
+objects apart with nothing tracked yet the nearest is taken (`several` refuse: AMBIGUOUS, nothing is published).
 Status (std_msgs/String, JSON) on `status_topic`: {target, state: searching|confirming|confirmed|ambiguous, score,
 why} — what the web GUI shows.
 
@@ -72,6 +72,8 @@ TOPIC_STYLES = {
 DEFAULT_CAMERAS = {"pan_tilt_camera": ("/pan_tilt_camera/pan_tilt_camera", "x_forward")}
 
 
+PLACE_R, PLACE_T = 0.06, 60.0  # m, s  a taught object was confirmed this near, this lately: there it needs no lead over the
+#                              other taught objects (small and far away the milk box is 0.94 against the can's 0.91-0.92)
 SLOW_FRAME = 1.0             # s  model server slower than this per frame: warned (a laptop GPU on battery: ~3 s)
 
 
@@ -107,7 +109,13 @@ class GsamTargetDetector(Node):
         self.dt, self.t_done = 0.0, None             # s  time between processed frames (smoothed)
         self.status_pub = self.create_publisher(String, p("status_topic", "/steve_perception/target_status"), 10)
         self.state, self.state_why, self.state_score = "searching", "", None
+        # a taught object is told from everything else by its colours and fingerprint, so the text model only has to propose
+        # it: at 0.35 the milk box (0.17-0.36 in the search pose) was not even among the candidates (robot 2026-12-25)
         self.box_threshold = p("box_threshold", 0.35)
+        self.box_threshold_taught = p("box_threshold_taught", 0.12)
+        self.max_dets_taught = p("max_dets_taught", 12)
+        self.several = p("several", "nearest")       # several objects match the taught one: nearest | refuse
+        self.place = None                            # (position, time) of the taught object where it was last confirmed
         self.text_threshold = p("text_threshold", 0.25)
         self.size_tol = p("size_tolerance", 0.4)     # apparent size within (1 ± tol) x expected
         self.gate, self.gate_hold = p("gate", 0.10), p("gate_hold", 2.0)
@@ -122,7 +130,7 @@ class GsamTargetDetector(Node):
         self.whole = None                            # (position, monotonic time) of the last frame that saw it whole
         server = p("server", GSAM_ENDPOINT)
 
-        self.client = ModelClient(server, timeout_s=p("server_timeout", 5.0))
+        self.client = ModelClient(server, timeout_s=p("server_timeout", 12.0))
         self.tf = Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = TransformListener(self.tf, self)
         self.pub = self.create_publisher(PointStamped, p("target_topic", "/steve_perception/target_point"), 10)
@@ -212,6 +220,7 @@ class GsamTargetDetector(Node):
                 self._process(*job)
             except ModelServerError as e:
                 self.err = str(e)
+                self._set_state("unavailable", self.err)  # the WBC waits instead of searching blindly
                 time.sleep(1.0)  # server down / loading: do not spin
             except Exception as e:  # never kill the worker thread
                 self.get_logger().error(f"{type(e).__name__}: {e}", throttle_duration_sec=2.0)
@@ -227,7 +236,11 @@ class GsamTargetDetector(Node):
         st = rgb_msg.header.stamp
         self.img_stamp = st.sec + st.nanosec * 1e-9  # the picture the next status is about
         t0 = time.monotonic()
-        dets = self.client.segment(rgb, self.prompt, self.box_threshold, self.text_threshold, embed=self.lib is not None)
+        if self.lib is not None:
+            thr = min(self.box_threshold, self.box_threshold_taught)
+            dets = self.client.segment(rgb, self.prompt, thr, min(self.text_threshold, thr), self.max_dets_taught, embed=True)
+        else:
+            dets = self.client.segment(rgb, self.prompt, self.box_threshold, self.text_threshold)
         self.t_sum += time.monotonic() - t0
         c["n_req"] += 1
         now = time.monotonic()
@@ -253,7 +266,8 @@ class GsamTargetDetector(Node):
             if self.lib is not None:  # is it THIS taught object, and not another taught one?
                 m = self.lib.match(d.get("embedding"), self.target, self.margin, d.get("sig"))
                 d["match"] = m.score
-                if not m.ok:
+                d["maybe"] = "" if m.ok else m.why
+                if not m.ok and not (m.like and self.place is not None and time.monotonic() - self.place[1] < PLACE_T):
                     d["why"] = m.why
                     continue
             p_opt, why = self._locate(d["mask"], depth, K, d)
@@ -274,6 +288,15 @@ class GsamTargetDetector(Node):
             R, tr = tf
             world = [(d, self._world_centre(d, R @ (R_OPT_TO_XFWD @ p if c["conv"] == "x_forward" else p) + tr,
                                             c, R, tr)) for d, p in cands]
+            # as like another taught object as the target: it is the target where that was confirmed before, else not
+            for d, x in world:
+                if d.get("maybe") and np.linalg.norm(x - self.place[0]) > PLACE_R:
+                    d["why"] = d["maybe"]
+            world = [w for w in world if not w[0].get("why")]
+        if cands and not world and self.lib is not None:
+            self._set_state("searching", next((d["why"] for d, _ in cands if d.get("why")), ""),
+                            max((d.get("match") or 0.0 for d, _ in cands), default=None))
+        if cands and world:
             best = max(world, key=lambda dw: (dw[0].get("match") or 0.0, dw[0]["sim"] or 0.0, dw[0]["score"]))
             tracking = self.last is not None and time.monotonic() - self.last[1] < gate_hold
             if tracking:
@@ -284,9 +307,13 @@ class GsamTargetDetector(Node):
                     tracking = False
             if self.lib is not None and not tracking and len(world) > 1 and max(
                     np.linalg.norm(w[1] - best[1]) for w in world) > self.gate:
-                # two objects pass as the taught one and none is tracked yet: refuse to choose
-                self._set_state("ambiguous", f"{len(world)} objects match {self.target}", best[0].get("match"))
-                best = None
+                if self.several == "refuse":
+                    self._set_state("ambiguous", f"{len(world)} objects match {self.target}", best[0].get("match"))
+                    best = None
+                else:  # two of the same (the two Barilla boxes, user 2026-12-25: either is fine): the nearest, and it stays
+                    known = self.place is not None and time.monotonic() - self.place[1] < PLACE_T
+                    at = self.place[0] if known else tr
+                    best = min(world, key=lambda dw: np.linalg.norm(dw[1] - at))
         if best is not None and self.lib is not None and not self.confirmed:
             # taught object: publish only once confirm_n frames within confirm_t s agree on where it is
             now = time.monotonic()
@@ -307,6 +334,8 @@ class GsamTargetDetector(Node):
             self.pub.publish(out)
             self._publish_cloud(out.header, best[0])
             self.last = (best[1], time.monotonic())
+            if self.lib is not None:
+                self.place = self.last
             c["n"] += 1
         chosen = best[0] if best else None
         if self.rec is not None:
