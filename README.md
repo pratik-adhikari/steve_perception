@@ -62,6 +62,9 @@ python3 source/scripts/export_data.py data/rtabmap.db --output_dir data/pipeline
 Run these steps using the Docker services.
 
 ### Step 1: Segmentation (Mask3D)
+> **Not runnable on this branch:** the Mask3D / OpenMask3D code and `run_segmentation.py` were removed on
+> 2026-10-13. This step and Option B below only describe the old pipeline.
+
 ```bash
 # Start Service
 docker compose up -d mask3d
@@ -95,6 +98,9 @@ python3 source/scripts/build_scene_graph.py --input data/pipeline_output/combine
 
 * **VGN** (`steve_perception/vgn/`): TSDF from depth views → 6-DOF grasps, used by
   `steve_wbc` ([README](steve_perception/vgn/README.md), `vgn_env` setup).
+* **Grounded SAM target detector** (`gsam_target_detector`): finds the target from a text prompt or a taught
+  object and publishes its centre for `steve_wbc`. It and Contact-GraspNet run as model servers in their own
+  conda envs ([README](steve_perception/model_server/README.md)).
 * **Hand-held grasp test** (`steve_perception/grasp_test/`): a USB RealSense (D415 / D435i) in
   your hand plays the wrist camera; snapshot → VGN or Contact-GraspNet (DiNBV-Grasp's server
   protocol) → grasp in the robot's `odom` → 9-DOF WBC trajectory, live in RViz
