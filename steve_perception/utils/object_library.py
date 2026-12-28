@@ -9,7 +9,7 @@ fingerprint threshold calibrated from its own views ("match_threshold").
     m = lib.match(embedding, "white_mug")            # -> Match(score, other, other_score, ok, why)
 
 An object counts as the target only when it is BOTH like the target (score >= its threshold) AND clearly more
-like it than like any other taught object (score - other_score >= margin): a look-alike that was taught too is
+like it than like any other taught object (fingerprint lead + COLOUR_WEIGHT x colour lead >= margin): a look-alike that was taught too is
 refused rather than picked. Pure NumPy + PyYAML (runs in the system Python of the detector and the teacher).
 """
 
@@ -57,6 +57,15 @@ COLOUR_LEAD = 0.15     # with such a colour match another taught object is a riv
 #                        beige milk carton, 0.99 alike in colour and 0.96 by fingerprint, was refused for a silver-red can at
 #                        0.74 and 0.95 (robot 2026-12-25)
 
+COLOUR_WEIGHT = 0.2    # the lead over a look-alike = fingerprint lead + this x colour lead: colours settle a near tie. Taught views,
+#                        each left out in turn (2026-12-28): milk 15 -> 23 of 24 known, can 21 -> 26 of 26, nothing taken
+#                        for another object; with 0.5 a milk view passed for the can
+
+SIZE_WEIGHT = 0.1      # ... + this x size lead (log ratio of the apparent size to the nearest taught view's): milk 23 -> 24 of 24,
+#                        18 -> 21 with the neighbouring views left out too, nothing taken for another object
+SIZE_OUTLIER = 2.0     # a view this many times larger than the object's median view shows the table, not the object: not used
+#                        (corny views of 28-31 cm among 8-13 cm made the beige milk box look like it)
+
 
 def calibrate_colour(sig):
     """Colour signature minimum of an object from its own views (COLOUR_SLACK, COLOUR_RANGE)."""
@@ -96,11 +105,18 @@ class ObjectLibrary:
             emb = np.asarray(d["emb"], float)
             if emb.ndim != 2 or not len(emb):
                 continue
+            sizes = np.asarray(d["sizes"], float) if "sizes" in d else None
+            sig = np.asarray(d["sig"], float) if "sig" in d else None
+            if sizes is not None and len(sizes) == len(emb):
+                keep = sizes <= SIZE_OUTLIER * np.median(sizes)
+                if keep.sum() >= 3:
+                    emb, sizes = emb[keep], sizes[keep]
+                    sig = sig[keep] if sig is not None and len(sig) == len(keep) else sig
             objects[prof.get("name", y.stem)] = {
-                "colour_min": calibrate_colour(d["sig"] if "sig" in d else None),
+                "colour_min": calibrate_colour(sig),
                 "emb": emb / np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-9),
-                "sig": np.asarray(d["sig"], float) if "sig" in d else None,
-                "sizes": np.asarray(d["sizes"], float) if "sizes" in d else None,
+                "sig": sig,
+                "sizes": sizes,
                 "threshold": float(prof.get("match_threshold") or (prof.get("extra") or {}).get("match_threshold")
                                    or calibrate_threshold(emb)[0]),
                 "profile": prof}
@@ -122,9 +138,16 @@ class ObjectLibrary:
             return None
         return max(similarity(s, sig) for s in S)
 
-    def match(self, emb, target, margin=MARGIN, sig=None):
+    def size_off(self, size, name):
+        """|log ratio| of an apparent size [m] to the nearest of the object's views; None without sizes."""
+        S = self.objects[name].get("sizes")
+        if not size or S is None or not len(S):
+            return None
+        return float(np.min(np.abs(np.log(np.asarray(S) / size))))
+
+    def match(self, emb, target, margin=MARGIN, sig=None, size=None):
         """sig: the candidate's colour signature — taught objects of clearly other colours are no rivals, and a strong
-        colour match relaxes the fingerprint threshold (COLOUR_STRONG / RELAX)."""
+        colour match relaxes the fingerprint threshold (COLOUR_STRONG / RELAX). size: its apparent size [m]."""
         if target not in self.objects:
             return Match(0.0, "", 0.0, False, f"'{target}' has no taught views")
         if emb is None:
@@ -147,6 +170,12 @@ class ObjectLibrary:
                 return Match(s, n, self.score(emb, n), False, f"the colours of {n} ({c:.2f} vs {r:.2f})")
         if c is not None and c < o.get("colour_min", COLOUR_MIN):
             return Match(s, on, so, False, f"other colours than {target} ({c:.2f} < {o['colour_min']:.2f})")
-        if others and s - so < margin:
-            return Match(s, on, so, False, f"as much like {on} ({s:.2f} vs {so:.2f})", like=True)
+        for sn, n in sorted(others, reverse=True):
+            r = self.colour(sig, n) if c is not None else None
+            lead = s - sn + (COLOUR_WEIGHT * (c - r) if r is not None else 0.0)
+            z, zn = self.size_off(size, target), self.size_off(size, n)
+            lead += SIZE_WEIGHT * (zn - z) if z is not None and zn is not None else 0.0
+            if lead < (0.0 if s - sn >= margin else margin):  # a clear fingerprint lead: only much better colours undo it
+                seen = f", colours {c:.2f} vs {r:.2f}" if r is not None else ""
+                return Match(s, n, sn, False, f"as much like {n} ({s:.2f} vs {sn:.2f}{seen})", like=True)
         return Match(s, on, so, True, "", like=True)

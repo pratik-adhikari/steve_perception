@@ -264,7 +264,8 @@ class GsamTargetDetector(Node):
                     d["why"] = f"look {d['sim']:.2f}"
                     continue
             if self.lib is not None:  # is it THIS taught object, and not another taught one?
-                m = self.lib.match(d.get("embedding"), self.target, self.margin, d.get("sig"))
+                m = self.lib.match(d.get("embedding"), self.target, self.margin, d.get("sig"),
+                                   self._apparent_size(d["mask"], depth, K))
                 d["match"] = m.score
                 d["maybe"] = "" if m.ok else m.why
                 if not m.ok and not (m.like and self.place is not None and time.monotonic() - self.place[1] < PLACE_T):
@@ -397,6 +398,11 @@ class GsamTargetDetector(Node):
                                "score": None if score is None else round(float(score), 3),
                                "stamp": getattr(self, "img_stamp", 0.0), "dt": round(float(self.dt), 3)})
         self.status_pub.publish(msg)
+
+    def _apparent_size(self, mask, depth, K):
+        """Diameter [m] of a disc of the mask's area at its depth (as object_teacher's "size"); None without depth."""
+        P = mask_points(depth, mask, K, self.min_range, self.max_range)
+        return None if len(P) < 30 else float(2.0 * np.sqrt(mask.sum() / np.pi) * np.median(P[:, 2]) / K[0, 0])
 
     def _locate(self, mask, depth, K, d=None):
         """(centre in the camera optical frame, None) or (None, reason)."""
