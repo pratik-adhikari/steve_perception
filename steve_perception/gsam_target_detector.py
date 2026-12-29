@@ -28,7 +28,8 @@ position is published, `confirm_n` accepted frames within `confirm_t` s (longer 
 slow: frame_windows) must agree (within `gate`); of two accepted
 objects apart with nothing tracked yet the nearest is taken (`several` refuse: AMBIGUOUS, nothing is published).
 Status (std_msgs/String, JSON) on `status_topic`: {target, state: searching|confirming|confirmed|ambiguous, score,
-why} — what the web GUI shows.
+why, at} — what the web GUI shows. at: where a possible target is that is not published (being confirmed, or as much
+like another taught object), else null — the WBC does not leave that side of the table yet.
 
 Records (save_dir, default auto = the launch's log folder, '' = off): <run>/detector/ gets an
 annotated frame every save_period s (masks, boxes, scores, why a mask was rejected, the chosen one
@@ -252,7 +253,8 @@ class GsamTargetDetector(Node):
         self.t_done = now
         confirm_t, gate_hold = frame_windows(self.dt, self.confirm_n, self.confirm_t, self.gate_hold)
 
-        K, cands = c["K"], []
+        K, cands, rivals = c["K"], [], []
+        self.maybe_at = None
         for d in dets:
             d["sim"] = None
             if self.appearance is not None:  # cheap colour check first: a different-looking object is not it
@@ -270,6 +272,8 @@ class GsamTargetDetector(Node):
                 d["maybe"] = "" if m.ok else m.why
                 if not m.ok and not (m.like and self.place is not None and time.monotonic() - self.place[1] < PLACE_T):
                     d["why"] = m.why
+                    if m.like:  # the target or its look-alike: not published, but the WBC is told where it is
+                        rivals.append((d, self._locate(d["mask"], depth, K, d)[0]))
                     continue
             p_opt, why = self._locate(d["mask"], depth, K, d)
             d["why"] = why
@@ -279,6 +283,12 @@ class GsamTargetDetector(Node):
         if self.lib is not None and self.confirmed and (self.last is None
                                                        or time.monotonic() - self.last[1] > gate_hold):
             self.confirmed, self.accepted = False, []  # lost: confirm it again before publishing
+        rivals = [r for r in rivals if r[1] is not None]
+        if not cands and rivals:
+            tf = self._lookup(rgb_msg)
+            if tf is not None:
+                p = max(rivals, key=lambda r: r[0].get("match") or 0.0)[1]
+                self.maybe_at = tf[0] @ (R_OPT_TO_XFWD @ p if c["conv"] == "x_forward" else p) + tf[1]
         if not cands and self.lib is not None:
             why = next((d["why"] for d in dets if d.get("why")), "" if dets else f"no '{self.prompt}' in view")
             self._set_state("searching", why, max((d.get("match") or 0.0 for d in dets), default=None))
@@ -321,6 +331,7 @@ class GsamTargetDetector(Node):
             self.accepted = [a for a in self.accepted if now - a[0] <= confirm_t
                              and np.linalg.norm(a[1] - best[1]) < self.gate] + [(now, best[1])]
             if len(self.accepted) < self.confirm_n:
+                self.maybe_at = best[1]
                 self._set_state("confirming", f"{len(self.accepted)}/{self.confirm_n} frames", best[0].get("match"))
                 best[0]["why"] = f"confirming {len(self.accepted)}/{self.confirm_n}"  # (records: not "none" without a reason)
                 best = None
@@ -393,9 +404,11 @@ class GsamTargetDetector(Node):
         """The taught object's detection status for the web GUI / the operator (status_topic, JSON). stamp: when the
         judged picture was taken, dt: seconds per picture — the WBC waits for a slow detector with these."""
         self.state, self.state_why, self.state_score = state, why, score
+        at = getattr(self, "maybe_at", None) if state in ("searching", "confirming") else None
         msg = String()
         msg.data = json.dumps({"target": self.target, "state": state, "why": why,
                                "score": None if score is None else round(float(score), 3),
+                               "at": None if at is None else [round(float(v), 4) for v in at],
                                "stamp": getattr(self, "img_stamp", 0.0), "dt": round(float(self.dt), 3)})
         self.status_pub.publish(msg)
 
